@@ -1,16 +1,16 @@
-// ===== 1. OFFLINE INDEXEDDB STORAGE =====
-let db;
+// ===== 1. NATIVE ANDROID INTERNAL FILE STORAGE (UNLIMITED PHOTOS, ZERO QUOTA FAIL) =====
 let currentFolderId = "root";
 let folderStack = [{ id: "root", name: "Home" }];
 let flashOn = false;
 let lastGeneratedQr = "";
 
-// ===== EDITOR, RE-EDIT & BATCH GALLERY STATE =====
+// ===== EDITOR, MULTI-CAMERA, RE-EDIT & BATCH STATE =====
 let sourceImg = null;
 let currentOrigDataUrl = "";
 let editingDocId = null;
 let editingDocMeta = null;
 
+let multiCamIds = [];
 let batchEditQueue = [];
 let batchEditIndex = -1;
 
@@ -29,7 +29,7 @@ let rotCanvas = document.createElement("canvas");
 let warpedCanvas = document.createElement("canvas");
 let filteredCanvas = document.createElement("canvas");
 
-// 4 Normalized Corners on rotCanvas: [TL, TR, BR, BL]
+// 4 Normalized Corners: [TL, TR, BR, BL]
 let cropCorners = [
   { x: 0.08, y: 0.08 },
   { x: 0.92, y: 0.08 },
@@ -37,8 +37,8 @@ let cropCorners = [
   { x: 0.08, y: 0.92 }
 ];
 
-// Active Touch / Drag State
-let dragMode = null; // "corner" | "edge" | "pan" | "pinch"
+// Touch / Gesture State
+let dragMode = null;
 let activeHandleIdx = -1;
 let dragStartCanvas = { x: 0, y: 0 };
 let dragStartNorm = { x: 0, y: 0 };
@@ -59,45 +59,22 @@ const PDF_SIZES = {
   Note: [540, 720]
 };
 
-function initDB() {
-  const req = indexedDB.open("DocScannerProDB", 1);
-  req.onupgradeneeded = (e) => {
-    const database = e.target.result;
-    if (!database.objectStoreNames.contains("folders")) {
-      database.createObjectStore("folders", { keyPath: "id" });
+function getStore() {
+  if (window.AndroidBridge && AndroidBridge.getStoreData) {
+    try {
+      return JSON.parse(AndroidBridge.getStoreData());
+    } catch (_) {
+      return { folders: [], docs: [] };
     }
-    if (!database.objectStoreNames.contains("docs")) {
-      database.createObjectStore("docs", { keyPath: "id" });
-    }
-  };
-  req.onsuccess = (e) => {
-    db = e.target.result;
-    loadFolderContents();
-  };
+  }
+  return { folders: [], docs: [] };
 }
 
-function dbGetAll(storeName) {
-  return new Promise((resolve) => {
-    const tx = db.transaction(storeName, "readonly");
-    const req = tx.objectStore(storeName).getAll();
-    req.onsuccess = () => resolve(req.result || []);
-  });
-}
-
-function dbPut(storeName, item) {
-  return new Promise((resolve) => {
-    const tx = db.transaction(storeName, "readwrite");
-    tx.objectStore(storeName).put(item);
-    tx.oncomplete = () => resolve();
-  });
-}
-
-function dbDelete(storeName, id) {
-  return new Promise((resolve) => {
-    const tx = db.transaction(storeName, "readwrite");
-    tx.objectStore(storeName).delete(id);
-    tx.oncomplete = () => resolve();
-  });
+function getDocFullDataUrl(docId, useOriginal = false) {
+  if (window.AndroidBridge && AndroidBridge.getDocBase64) {
+    return AndroidBridge.getDocBase64(docId, useOriginal) || "";
+  }
+  return "";
 }
 
 // ===== 2. NAVIGATION & FLASHLIGHT =====
@@ -130,16 +107,13 @@ function notify(msg) {
   else alert(msg);
 }
 
-// ===== 3. FOLDERS & DOCUMENTS (WITH RE-EDIT OPTION) =====
-async function createFolderPrompt() {
+// ===== 3. FOLDERS & DOCUMENTS =====
+function createFolderPrompt() {
   const name = prompt("Naya Folder / Subfolder ka naam likhein:");
   if (!name || !name.trim()) return;
-  await dbPut("folders", {
-    id: "fld_" + Date.now(),
-    parentId: currentFolderId,
-    name: name.trim(),
-    createdAt: Date.now()
-  });
+  if (window.AndroidBridge) {
+    AndroidBridge.saveFolder("fld_" + Date.now(), currentFolderId, name.trim(), Date.now());
+  }
   loadFolderContents();
 }
 
@@ -156,22 +130,23 @@ function goUpFolder() {
   loadFolderContents();
 }
 
-async function deleteFolder(id) {
+function deleteFolder(id) {
   if (!confirm("Is folder ko delete karein?")) return;
-  await dbDelete("folders", id);
+  if (window.AndroidBridge) AndroidBridge.deleteFolder(id);
   loadFolderContents();
 }
 
-async function deleteDoc(id) {
+function deleteDoc(id) {
   if (!confirm("Is scan ko delete karein?")) return;
-  await dbDelete("docs", id);
+  if (window.AndroidBridge) AndroidBridge.deleteDoc(id);
   loadFolderContents();
 }
 
-async function loadFolderContents() {
+function loadFolderContents() {
   document.getElementById("folderPath").textContent = folderStack.map((f) => f.name).join(" / ");
-  const allFolders = await dbGetAll("folders");
-  const allDocs = await dbGetAll("docs");
+  const store = getStore();
+  const allFolders = store.folders || [];
+  const allDocs = store.docs || [];
 
   const subFolders = allFolders.filter((f) => f.parentId === currentFolderId);
   const folderDocs = allDocs
@@ -195,7 +170,7 @@ async function loadFolderContents() {
   const dList = document.getElementById("docList");
   dList.innerHTML = "";
   if (folderDocs.length === 0 && subFolders.length === 0) {
-    dList.innerHTML = `<p class="muted" style="grid-column:1/-1;text-align:center;">Koi scan nahi hai. Upar se Camera Scan ya Gallery chunein.</p>`;
+    dList.innerHTML = `<p class="muted" style="grid-column:1/-1;text-align:center;">Koi scan nahi hai. Upar se Camera 1, Camera Multi ya Gallery chunein.</p>`;
     return;
   }
 
@@ -203,7 +178,7 @@ async function loadFolderContents() {
     const card = document.createElement("div");
     card.className = "doc-card";
     card.innerHTML = `
-      <img src="${doc.dataUrl}" alt="${doc.name}" onclick="editSavedDoc('${doc.id}', false)" />
+      <img src="${doc.thumbDataUrl}" alt="${doc.name}" onclick="editSavedDoc('${doc.id}', false)" />
       <div class="doc-meta">
         <p>${doc.name}</p>
         <div class="doc-actions">
@@ -219,8 +194,100 @@ async function loadFolderContents() {
   });
 }
 
-// ===== 4. IMAGE LOADING, GALLERY BATCH EDIT & RE-EDIT =====
-function handleImageInput(event) {
+// ===== 4. NATIVE CAMERA (SINGLE & MULTI-PAGE) + GALLERY =====
+function startSingleCamera() {
+  clearBatchState();
+  editingDocId = null;
+  editingDocMeta = null;
+  if (window.AndroidBridge && AndroidBridge.openNativeCamera) {
+    AndroidBridge.openNativeCamera("single", currentFolderId);
+  } else {
+    notify("Camera sirf Android APK mein chalta hai");
+  }
+}
+
+function startMultiCamera() {
+  clearBatchState();
+  editingDocId = null;
+  editingDocMeta = null;
+  multiCamIds = [];
+  if (window.AndroidBridge && AndroidBridge.openNativeCamera) {
+    AndroidBridge.openNativeCamera("multi", currentFolderId);
+  } else {
+    notify("Camera sirf Android APK mein chalta hai");
+  }
+}
+
+function captureNextMultiPhoto() {
+  if (window.AndroidBridge && AndroidBridge.openNativeCamera) {
+    AndroidBridge.openNativeCamera("multi", currentFolderId);
+  }
+}
+
+window.onNativeSingleCamCaptured = function () {
+  if (!window.AndroidBridge) return;
+  const dataUrl = AndroidBridge.getLastSingleCameraBase64();
+  if (!dataUrl) {
+    notify("Photo load nahi hui, dobara khinchein");
+    return;
+  }
+  editingDocId = null;
+  editingDocMeta = null;
+  clearBatchState();
+  openImageInEditor(dataUrl);
+};
+
+window.onNativeMultiCamCaptured = function (docId) {
+  if (docId) multiCamIds.push(docId);
+  loadFolderContents();
+  showMultiCamModal();
+};
+
+window.onNativeCameraCancelled = function () {
+  if (multiCamIds.length > 0) {
+    showMultiCamModal();
+  }
+};
+
+function showMultiCamModal() {
+  const modal = document.getElementById("multiCamModal");
+  const title = document.getElementById("multiCamTitle");
+  const strip = document.getElementById("multiCamStrip");
+  const count = multiCamIds.length;
+
+  title.textContent = `Multi Camera: ${count} Photo${count > 1 ? "s" : ""} Saved`;
+  const allDocs = getStore().docs || [];
+  strip.innerHTML = "";
+  multiCamIds.forEach((id) => {
+    const d = allDocs.find((x) => x.id === id);
+    if (d && d.thumbDataUrl) {
+      const img = document.createElement("img");
+      img.src = d.thumbDataUrl;
+      strip.appendChild(img);
+    }
+  });
+  strip.scrollLeft = strip.scrollWidth;
+  modal.classList.remove("hidden");
+}
+
+function editAllMultiPhotos() {
+  document.getElementById("multiCamModal").classList.add("hidden");
+  if (multiCamIds.length === 0) return;
+  batchEditQueue = multiCamIds.slice();
+  batchEditIndex = 0;
+  multiCamIds = [];
+  editSavedDoc(batchEditQueue[0], true);
+}
+
+function finishMultiCamera() {
+  document.getElementById("multiCamModal").classList.add("hidden");
+  const total = multiCamIds.length;
+  multiCamIds = [];
+  loadFolderContents();
+  if (total > 0) notify(`${total} photos folder mein save ho gayi!`);
+}
+
+function handleGalleryInput(event) {
   const files = Array.from(event.target.files || []);
   event.target.value = "";
   if (files.length === 0) return;
@@ -233,45 +300,44 @@ function handleImageInput(event) {
       openImageInEditor(dataUrl);
     });
   } else {
-    batchImportAndEdit(files);
+    batchImportGallery(files);
   }
 }
 
-async function batchImportAndEdit(files) {
+async function batchImportGallery(files) {
   notify(files.length + " photos import ho rahi hain...");
   const newIds = [];
   const baseTime = Date.now();
 
   for (let i = 0; i < files.length; i++) {
     const dataUrl = await readAndCompressFile(files[i]);
-    const docId = "doc_" + baseTime + "_" + i;
-    await dbPut("docs", {
-      id: docId,
-      folderId: currentFolderId,
-      name: "Scan_" + (i + 1) + ".jpg",
-      dataUrl,
-      origDataUrl: dataUrl,
-      createdAt: baseTime + i
-    });
+    const b64 = dataUrl.split(",")[1];
+    const docId = "doc_" + baseTime + "_" + i + "_" + Math.floor(Math.random() * 1000);
+    const name = "Gallery_" + (i + 1) + ".jpg";
+    if (window.AndroidBridge) {
+      AndroidBridge.saveDoc(docId, currentFolderId, name, b64, b64, baseTime + i);
+    }
     newIds.push(docId);
   }
 
-  await loadFolderContents();
+  loadFolderContents();
   batchEditQueue = newIds;
   batchEditIndex = 0;
-  notify("Sabhi photos save ho gayi! Ab ek-ek karke crop aur enhance karein.");
-  await editSavedDoc(batchEditQueue[0], true);
+  notify("Sabhi gallery photos save ho gayi! Ab ek-ek karke edit karein.");
+  editSavedDoc(batchEditQueue[0], true);
 }
 
-async function editSavedDoc(docId, fromBatch = false) {
+function editSavedDoc(docId, fromBatch = false) {
   if (!fromBatch) clearBatchState();
-  const allDocs = await dbGetAll("docs");
+  const allDocs = getStore().docs || [];
   const doc = allDocs.find((d) => d.id === docId);
-  if (!doc) return;
+  if (!doc) return notify("Document nahi mila");
+
+  const srcUrl = getDocFullDataUrl(doc.id, true);
+  if (!srcUrl) return notify("Image file nahi mili");
 
   editingDocId = doc.id;
   editingDocMeta = doc;
-  const srcUrl = doc.origDataUrl || doc.dataUrl;
   openImageInEditor(srcUrl);
   updateBatchUI();
 }
@@ -291,7 +357,7 @@ function updateBatchUI() {
     bar.classList.remove("hidden");
     const cur = batchEditIndex + 1;
     const tot = batchEditQueue.length;
-    label.textContent = `Gallery Edit: ${cur} / ${tot}`;
+    label.textContent = `Batch Edit: ${cur} / ${tot}`;
     saveBtn.textContent = cur < tot ? `Save & Next (${cur}/${tot})` : "Save & Finish";
   } else {
     bar.classList.add("hidden");
@@ -299,11 +365,11 @@ function updateBatchUI() {
   }
 }
 
-async function skipBatchItem() {
+function skipBatchItem() {
   if (batchEditQueue.length === 0) return;
   if (batchEditIndex + 1 < batchEditQueue.length) {
     batchEditIndex++;
-    await editSavedDoc(batchEditQueue[batchEditIndex], true);
+    editSavedDoc(batchEditQueue[batchEditIndex], true);
   } else {
     exitBatchEdit();
   }
@@ -455,7 +521,7 @@ function updateZoomLabel() {
   if (lbl) lbl.textContent = Math.round(viewZoom * 100) + "%";
 }
 
-// ===== 6. IMPROVED SMART AUTO-CROP (OTSU + CONNECTED COMPONENT + CONVEX HULL MAX-QUAD) =====
+// ===== 6. SMART AUTO-CROP (OTSU + CONNECTED COMPONENT + MAX-QUAD) =====
 function autoDetectCorners(silent = false) {
   if (!sourceImg || !rotCanvas.width) return;
 
@@ -468,7 +534,6 @@ function autoDetectCorners(silent = false) {
   tctx.drawImage(rotCanvas, 0, 0, sw, sh);
   const rgba = tctx.getImageData(0, 0, sw, sh).data;
 
-  // Step 1: Paper-likeness score (high brightness + low color saturation)
   const rawScore = new Uint8Array(sw * sh);
   for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
     const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
@@ -477,7 +542,6 @@ function autoDetectCorners(silent = false) {
     rawScore[p] = Math.max(0, Math.min(255, Math.round(lum - 0.42 * sat)));
   }
 
-  // Step 2: 3x3 Box Blur to remove text/grain inside paper
   const blur = new Uint8Array(sw * sh);
   for (let y = 1; y < sh - 1; y++) {
     for (let x = 1; x < sw - 1; x++) {
@@ -490,7 +554,6 @@ function autoDetectCorners(silent = false) {
     }
   }
 
-  // Step 3: Otsu automatic threshold
   const hist = new Int32Array(256);
   const total = (sw - 2) * (sh - 2);
   for (let y = 1; y < sh - 1; y++) {
@@ -516,15 +579,13 @@ function autoDetectCorners(silent = false) {
     }
   }
 
-  // Step 4: Binary mask + Morphological Closing (dilate -> erode) to fill dark text gaps
   let mask = new Uint8Array(sw * sh);
   for (let i = 0; i < sw * sh; i++) {
     mask[i] = blur[i] >= otsuThresh ? 1 : 0;
   }
-  mask = morphPass(mask, sw, sh, 1); // dilate
-  mask = morphPass(mask, sw, sh, 0); // erode
+  mask = morphPass(mask, sw, sh, 1);
+  mask = morphPass(mask, sw, sh, 0);
 
-  // Step 5: Connected Component Labeling -> pick best paper region
   const visited = new Uint8Array(sw * sh);
   const queue = new Int32Array(sw * sh);
   let bestScore = -1;
@@ -585,7 +646,6 @@ function autoDetectCorners(silent = false) {
   if (bestBoundary && bestBoundary.length >= 12) {
     let hull = computeConvexHull(bestBoundary);
     if (hull.length >= 4) {
-      // Reduce hull to max 22 vertices keeping true sharp corners
       hull = simplifyHullToMax(hull, 22);
       const quad = findMaxAreaQuad(hull);
       if (quad) {
@@ -641,17 +701,13 @@ function computeConvexHull(points) {
 
   const lower = [];
   for (const p of pts) {
-    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
-      lower.pop();
-    }
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
     lower.push(p);
   }
   const upper = [];
   for (let i = pts.length - 1; i >= 0; i--) {
     const p = pts[i];
-    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
-      upper.pop();
-    }
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
     upper.push(p);
   }
   lower.pop();
@@ -662,17 +718,12 @@ function computeConvexHull(points) {
 function simplifyHullToMax(hull, maxN) {
   const pts = hull.slice();
   const triArea = (a, b, c) => Math.abs((a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y)) * 0.5);
-
   while (pts.length > maxN) {
-    let minA = Infinity;
-    let minIdx = 0;
+    let minA = Infinity, minIdx = 0;
     const n = pts.length;
     for (let i = 0; i < n; i++) {
       const a = triArea(pts[(i - 1 + n) % n], pts[i], pts[(i + 1) % n]);
-      if (a < minA) {
-        minA = a;
-        minIdx = i;
-      }
+      if (a < minA) { minA = a; minIdx = i; }
     }
     pts.splice(minIdx, 1);
   }
@@ -683,9 +734,7 @@ function findMaxAreaQuad(hull) {
   const n = hull.length;
   if (n < 4) return null;
   const triArea = (a, b, c) => Math.abs((a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y)) * 0.5);
-
-  let bestArea = -1;
-  let best = null;
+  let bestArea = -1, best = null;
   for (let a = 0; a < n - 3; a++) {
     for (let b = a + 1; b < n - 2; b++) {
       for (let c = b + 1; c < n - 1; c++) {
@@ -707,16 +756,10 @@ function orderQuadClockwise(pts) {
   const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
   const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
   const sorted = pts.slice().sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
-
-  // Rotate so top-left (min x + y) is index 0
-  let tlIdx = 0;
-  let minSum = Infinity;
+  let tlIdx = 0, minSum = Infinity;
   for (let i = 0; i < 4; i++) {
     const s = sorted[i].x + sorted[i].y;
-    if (s < minSum) {
-      minSum = s;
-      tlIdx = i;
-    }
+    if (s < minSum) { minSum = s; tlIdx = i; }
   }
   const ordered = [
     sorted[tlIdx],
@@ -724,15 +767,10 @@ function orderQuadClockwise(pts) {
     sorted[(tlIdx + 2) % 4],
     sorted[(tlIdx + 3) % 4]
   ];
-
-  // Ensure clockwise orientation in screen space (Y down): TL -> TR -> BR -> BL
   const cross =
     (ordered[1].x - ordered[0].x) * (ordered[2].y - ordered[0].y) -
     (ordered[1].y - ordered[0].y) * (ordered[2].x - ordered[0].x);
-  if (cross < 0) {
-    return [ordered[0], ordered[3], ordered[2], ordered[1]];
-  }
-  return ordered;
+  return cross < 0 ? [ordered[0], ordered[3], ordered[2], ordered[1]] : ordered;
 }
 
 // ===== 7. CANVAS STAGE WITH ZOOM, 4 CORNERS + 4 SIDE SLIDER HANDLES =====
@@ -790,7 +828,6 @@ function drawEditorStage() {
     y: drawY + c.y * drawH
   }));
 
-  // Dim outside selected quad
   ctx.save();
   ctx.fillStyle = "rgba(2, 6, 23, 0.55)";
   ctx.beginPath();
@@ -803,7 +840,6 @@ function drawEditorStage() {
   ctx.fill("evenodd");
   ctx.restore();
 
-  // Polygon border
   ctx.save();
   ctx.strokeStyle = "#38bdf8";
   ctx.lineWidth = 2.5;
@@ -813,7 +849,6 @@ function drawEditorStage() {
   ctx.closePath();
   ctx.stroke();
 
-  // 4 Side Slider Handles (Pill bars on Top, Right, Bottom, Left edges)
   const mids = getEdgeMidpoints(pts);
   mids.forEach((m, idx) => {
     const isActive = dragMode === "edge" && activeHandleIdx === idx;
@@ -824,7 +859,11 @@ function drawEditorStage() {
     const barH = isActive ? 12 : 10;
     const r = barH / 2;
     ctx.beginPath();
-    ctx.roundRect(-barW / 2, -barH / 2, barW, barH, r);
+    if (ctx.roundRect) {
+      ctx.roundRect(-barW / 2, -barH / 2, barW, barH, r);
+    } else {
+      ctx.rect(-barW / 2, -barH / 2, barW, barH);
+    }
     ctx.fillStyle = isActive ? "#facc15" : "#0ea5e9";
     ctx.fill();
     ctx.lineWidth = 2;
@@ -833,7 +872,6 @@ function drawEditorStage() {
     ctx.restore();
   });
 
-  // 4 Corner Handles (Circles)
   pts.forEach((p, idx) => {
     const isActive = dragMode === "corner" && activeHandleIdx === idx;
     ctx.beginPath();
@@ -846,7 +884,6 @@ function drawEditorStage() {
   });
   ctx.restore();
 
-  // Magnifier Loupe when dragging corner or side slider
   if ((dragMode === "corner" || dragMode === "edge") && activeHandleIdx >= 0) {
     let focusNorm;
     if (dragMode === "corner") {
@@ -914,16 +951,12 @@ function drawMagnifierLoupe(ctx, cssW, normPt) {
 
   function getPos(touchLike) {
     const rect = canvas.getBoundingClientRect();
-    return {
-      x: touchLike.clientX - rect.left,
-      y: touchLike.clientY - rect.top
-    };
+    return { x: touchLike.clientX - rect.left, y: touchLike.clientY - rect.top };
   }
 
   function onTouchStart(e) {
     if (!sourceImg) return;
 
-    // 2-finger Pinch-to-Zoom
     if (e.touches && e.touches.length === 2) {
       e.preventDefault();
       const p1 = getPos(e.touches[0]);
@@ -940,16 +973,12 @@ function drawMagnifierLoupe(ctx, cssW, normPt) {
     const pos = getPos(e.touches ? e.touches[0] : e);
 
     if (editorMode === "crop") {
-      // 1. Check 4 Corner Handles
       let bestCorner = -1, bestCDist = 34;
       cropCorners.forEach((c, idx) => {
         const px = imgDrawRect.x + c.x * imgDrawRect.w;
         const py = imgDrawRect.y + c.y * imgDrawRect.h;
         const d = Math.hypot(pos.x - px, pos.y - py);
-        if (d < bestCDist) {
-          bestCDist = d;
-          bestCorner = idx;
-        }
+        if (d < bestCDist) { bestCDist = d; bestCorner = idx; }
       });
 
       if (bestCorner >= 0) {
@@ -960,7 +989,6 @@ function drawMagnifierLoupe(ctx, cssW, normPt) {
         return;
       }
 
-      // 2. Check 4 Side Slider Handles
       const pts = cropCorners.map((c) => ({
         x: imgDrawRect.x + c.x * imgDrawRect.w,
         y: imgDrawRect.y + c.y * imgDrawRect.h
@@ -969,10 +997,7 @@ function drawMagnifierLoupe(ctx, cssW, normPt) {
       let bestEdge = -1, bestEDist = 32;
       mids.forEach((m, idx) => {
         const d = Math.hypot(pos.x - m.x, pos.y - m.y);
-        if (d < bestEDist) {
-          bestEDist = d;
-          bestEdge = idx;
-        }
+        if (d < bestEDist) { bestEDist = d; bestEdge = idx; }
       });
 
       if (bestEdge >= 0) {
@@ -991,7 +1016,6 @@ function drawMagnifierLoupe(ctx, cssW, normPt) {
       }
     }
 
-    // 3. Pan when zoomed in
     if (viewZoom > 1.01) {
       e.preventDefault();
       dragMode = "pan";
@@ -1013,11 +1037,7 @@ function drawMagnifierLoupe(ctx, cssW, normPt) {
       viewZoom = Math.max(1.0, Math.min(4.0, pinchStartZoom * (dist / pinchStartDist)));
       viewPanX = panStartOffset.x + (mid.x - dragStartCanvas.x);
       viewPanY = panStartOffset.y + (mid.y - dragStartCanvas.y);
-      if (viewZoom <= 1.01) {
-        viewZoom = 1.0;
-        viewPanX = 0;
-        viewPanY = 0;
-      }
+      if (viewZoom <= 1.01) { viewZoom = 1.0; viewPanX = 0; viewPanY = 0; }
       updateZoomLabel();
       drawEditorStage();
       return;
@@ -1044,7 +1064,6 @@ function drawMagnifierLoupe(ctx, cssW, normPt) {
       const ey = pB.y - pA.y;
       const len = Math.hypot(ex, ey) || 1;
 
-      // Slide edge smoothly along its perpendicular normal
       const nx = -ey / len;
       const ny = ex / len;
       const proj = dx * nx + dy * ny;
@@ -1128,11 +1147,7 @@ function applyPerspectiveCrop() {
     { x: 0, y: dstH - 1 }
   ];
   const H = computeHomography(dstPts, [p0, p1, p2, p3]);
-
-  if (!H) {
-    notify("Crop points sahi set karein (lines cross na hon)");
-    return;
-  }
+  if (!H) return notify("Crop points sahi set karein (lines cross na hon)");
 
   const sctx = rotCanvas.getContext("2d");
   const srcData = sctx.getImageData(0, 0, srcW, srcH).data;
@@ -1230,7 +1245,7 @@ function solveLinearSystem(A, b) {
   return M.map((row) => row[n]);
 }
 
-// ===== 10. UPGRADED FILTERS (WHITE PAPER + RICH TEXT COLOR) =====
+// ===== 10. COLOR-SAFE WHITE PAPER & TEXT ENHANCE FILTERS =====
 function setFilter(filterName, btnEl) {
   currentFilter = filterName;
   document.querySelectorAll(".filter-chip").forEach((b) => b.classList.remove("active"));
@@ -1251,8 +1266,6 @@ function applyCurrentFilterToWarped() {
   }
 }
 
-  // Estimates saturation-safe local paper background so shadows turn white
-// without erasing colored boxes, stamps, or light-colored text
 function buildLocalBackgroundMap(canvas, w, h) {
   const div = Math.max(16, Math.round(Math.max(w, h) / 26));
   const bw = Math.max(8, Math.round(w / div));
@@ -1268,17 +1281,12 @@ function buildLocalBackgroundMap(canvas, w, h) {
   const sd = sImg.data;
   const copy = new Uint8ClampedArray(sd);
 
-  // Step 1: Estimate global neutral paper white color (low saturation + high brightness)
   const neutralCandidates = [];
   for (let i = 0; i < copy.length; i += 4) {
     const r = copy[i], g = copy[i + 1], b = copy[i + 2];
-    const maxC = Math.max(r, g, b);
-    const minC = Math.min(r, g, b);
-    const sat = maxC - minC;
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if (sat < 38 && lum > 105) {
-      neutralCandidates.push({ r, g, b, lum });
-    }
+    if (sat < 38 && lum > 105) neutralCandidates.push({ r, g, b, lum });
   }
   let gPaperR = 235, gPaperG = 235, gPaperB = 235;
   if (neutralCandidates.length >= 6) {
@@ -1289,7 +1297,6 @@ function buildLocalBackgroundMap(canvas, w, h) {
     gPaperB = Math.max(155, neutralCandidates[pIdx].b);
   }
 
-  // Step 2: 5x5 local max filter (only trusting low-saturation paper pixels)
   for (let y = 0; y < bh; y++) {
     for (let x = 0; x < bw; x++) {
       let bestLum = -1;
@@ -1303,7 +1310,6 @@ function buildLocalBackgroundMap(canvas, w, h) {
           const r = copy[ii], g = copy[ii + 1], b = copy[ii + 2];
           const sat = Math.max(r, g, b) - Math.min(r, g, b);
           const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-          // Prefer bright neutral paper pixels over colored blocks/logos
           const score = lum - sat * 1.1;
           if (score > bestLum) {
             bestLum = score;
@@ -1312,7 +1318,6 @@ function buildLocalBackgroundMap(canvas, w, h) {
         }
       }
 
-      // If local patch is strongly colored or too dark, pull back toward global paper white
       const localSat = Math.max(br, bg, bb) - Math.min(br, bg, bb);
       const pull = Math.min(1, Math.max(0, (localSat - 24) / 36));
       br = br * (1 - pull) + gPaperR * pull;
@@ -1345,7 +1350,6 @@ function applyUnsharpLuminance(d, w, h, amount) {
       const bot = idx + w * 4;
       const left = idx - 4;
       const right = idx + 4;
-
       for (let c = 0; c < 3; c++) {
         const blur = (copy[idx + c] * 4 + copy[top + c] + copy[bot + c] + copy[left + c] + copy[right + c]) * 0.125;
         const sharp = copy[idx + c] + (copy[idx + c] - blur) * amount;
@@ -1359,7 +1363,6 @@ function applyPixelFilter(ctx, w, h, mode) {
   const imgData = ctx.getImageData(0, 0, w, h);
   const d = imgData.data;
 
-  // Color, Auto Enhance (magic), B/W, and Grey all use shadow-free paper whitening
   if (mode === "color" || mode === "magic" || mode === "bw" || mode === "grey") {
     const bgD = buildLocalBackgroundMap(ctx.canvas, w, h);
 
@@ -1368,18 +1371,14 @@ function applyPixelFilter(ctx, w, h, mode) {
       const bg = bgD[i + 1];
       const bb = bgD[i + 2];
 
-      // Remove uneven shadow & yellow tint relative to local paper
       let r = Math.min(255, (d[i] / br) * 255);
       let g = Math.min(255, (d[i + 1] / bg) * 255);
       let b = Math.min(255, (d[i + 2] / bb) * 255);
 
       if (mode === "color" || mode === "magic") {
-        const maxC = Math.max(r, g, b);
-        const minC = Math.min(r, g, b);
-        const sat = maxC - minC;
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
 
-        // Only neutral bright paper fades to white; colored or faint ink stays 100% protected
         const whiteStart = mode === "color" ? 218 : 224;
         const whiteFull = mode === "color" ? 242 : 246;
         const lumF = Math.max(0, Math.min(1, (lum - whiteStart) / (whiteFull - whiteStart)));
@@ -1387,17 +1386,14 @@ function applyPixelFilter(ctx, w, h, mode) {
         const rawBlend = lumF * neuF;
         const paperBlend = rawBlend * rawBlend * (3 - 2 * rawBlend);
 
-        // Smooth gamma ink-deepening (no hard white clipping on light text or colors)
         const gamma = mode === "color" ? 1.22 : 1.28;
-        const lumNorm = lum / 255;
-        const targetLum = Math.pow(lumNorm, gamma) * 255;
+        const targetLum = Math.pow(lum / 255, gamma) * 255;
         const lumScale = lum > 1 ? targetLum / lum : 1;
 
         let cr = r * lumScale;
         let cg = g * lumScale;
         let cb = b * lumScale;
 
-        // Keep colored ink (blue/red/green/yellow) rich & vivid without washing out
         const newLum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
         const satBoost = mode === "color" ? 1.32 : 1.2;
         cr = newLum + (cr - newLum) * satBoost;
@@ -1423,12 +1419,8 @@ function applyPixelFilter(ctx, w, h, mode) {
       d[i + 2] = Math.max(0, Math.min(255, b));
     }
 
-    // Add gentle crispness to text edges in Auto Enhance & Color modes
-    if (mode === "magic") {
-      applyUnsharpLuminance(d, w, h, 0.55);
-    } else if (mode === "color") {
-      applyUnsharpLuminance(d, w, h, 0.28);
-    }
+    if (mode === "magic") applyUnsharpLuminance(d, w, h, 0.55);
+    else if (mode === "color") applyUnsharpLuminance(d, w, h, 0.28);
 
     ctx.putImageData(imgData, 0, 0);
     return;
@@ -1470,36 +1462,45 @@ function applyPixelFilter(ctx, w, h, mode) {
   }
   ctx.putImageData(imgData, 0, 0);
 }
-async function saveEditedDoc() {
-  if (!filteredCanvas.width) return notify("Pehle photo scan aur straighten karein");
-  const dataUrl = filteredCanvas.toDataURL("image/jpeg", 0.92);
 
+function saveEditedDoc() {
+  if (!filteredCanvas.width) return notify("Pehle photo scan aur straighten karein");
+  const editedB64 = filteredCanvas.toDataURL("image/jpeg", 0.9).split(",")[1];
+  const now = Date.now();
+
+  let res = "OK";
   if (editingDocId && editingDocMeta) {
-    await dbPut("docs", {
-      ...editingDocMeta,
-      dataUrl,
-      origDataUrl: editingDocMeta.origDataUrl || currentOrigDataUrl || dataUrl
-    });
+    if (window.AndroidBridge) {
+      res = AndroidBridge.saveDoc(
+        editingDocId,
+        editingDocMeta.folderId,
+        editingDocMeta.name,
+        editedB64,
+        "",
+        editingDocMeta.createdAt
+      );
+    }
   } else {
-    await dbPut("docs", {
-      id: "doc_" + Date.now(),
-      folderId: currentFolderId,
-      name: "Doc_" + new Date().toLocaleTimeString().replace(/[: ]/g, "_") + ".jpg",
-      dataUrl,
-      origDataUrl: currentOrigDataUrl || dataUrl,
-      createdAt: Date.now()
-    });
+    const newId = "doc_" + now + "_" + Math.floor(Math.random() * 1000);
+    const name = "Doc_" + new Date().toLocaleTimeString().replace(/[: ]/g, "_") + ".jpg";
+    const origB64 = currentOrigDataUrl ? currentOrigDataUrl.split(",")[1] : editedB64;
+    if (window.AndroidBridge) {
+      res = AndroidBridge.saveDoc(newId, currentFolderId, name, editedB64, origB64, now);
+    }
   }
 
-  // If in Gallery Batch Edit mode, automatically open next photo
+  if (res !== "OK") {
+    return notify("Save error: " + res);
+  }
+
   if (batchEditQueue.length > 0 && batchEditIndex >= 0) {
     if (batchEditIndex + 1 < batchEditQueue.length) {
       batchEditIndex++;
       notify("Save ho gaya! Agli photo khul rahi hai...");
-      await editSavedDoc(batchEditQueue[batchEditIndex], true);
+      editSavedDoc(batchEditQueue[batchEditIndex], true);
       return;
     } else {
-      notify("Sabhi gallery photos edit aur save ho gayi!");
+      notify("Sabhi photos edit aur save ho gayi!");
       exitBatchEdit();
       return;
     }
@@ -1508,6 +1509,7 @@ async function saveEditedDoc() {
   notify(editingDocId ? "Document update ho gaya!" : "Document save ho gaya!");
   editingDocId = null;
   editingDocMeta = null;
+  currentOrigDataUrl = "";
   switchTab("docs");
   loadFolderContents();
 }
@@ -1529,17 +1531,16 @@ function runOcrFromEditor() {
   triggerNativeOcr(b64);
 }
 
-async function runOcrFromDoc(docId) {
-  const allDocs = await dbGetAll("docs");
-  const doc = allDocs.find((d) => d.id === docId);
-  if (!doc) return;
+function runOcrFromDoc(docId) {
+  const fullUrl = getDocFullDataUrl(docId, false);
+  if (!fullUrl) return notify("Image nahi mili");
   switchTab("ocr");
-  triggerNativeOcr(doc.dataUrl.split(",")[1]);
+  triggerNativeOcr(fullUrl.split(",")[1]);
 }
 
 function triggerNativeOcr(base64Image) {
   const lang = document.getElementById("ocrLangSelect").value;
-  document.getElementById("ocrStatus").textContent = "Text scan ho raha hai (Offline ML Kit)...";
+  document.getElementById("ocrStatus").textContent = "Text scan ho raha hai (Offline OCR)...";
   document.getElementById("ocrOutputText").value = "";
 
   if (window.AndroidBridge) {
@@ -1594,11 +1595,13 @@ function clearOcrText() {
 }
 
 // ===== 12. EXPORT JPEG & PURE-JS MULTI-PAGE PDF =====
-async function exportSingleJpg(docId, action) {
-  const allDocs = await dbGetAll("docs");
+function exportSingleJpg(docId, action) {
+  const allDocs = getStore().docs || [];
   const doc = allDocs.find((d) => d.id === docId);
   if (!doc) return;
-  const b64 = doc.dataUrl.split(",")[1];
+  const fullUrl = getDocFullDataUrl(docId, false);
+  if (!fullUrl) return notify("Image nahi mili");
+  const b64 = fullUrl.split(",")[1];
   if (window.AndroidBridge) {
     if (action === "save") AndroidBridge.saveToDevice(b64, doc.name, "image/jpeg");
     else AndroidBridge.shareFile(b64, doc.name, "image/jpeg");
@@ -1606,7 +1609,7 @@ async function exportSingleJpg(docId, action) {
 }
 
 async function exportFolderPdf(action) {
-  const allDocs = await dbGetAll("docs");
+  const allDocs = getStore().docs || [];
   const folderDocs = allDocs
     .filter((d) => d.folderId === currentFolderId)
     .sort((a, b) => a.createdAt - b.createdAt);
@@ -1620,13 +1623,17 @@ async function exportFolderPdf(action) {
 
   const pages = [];
   for (const doc of folderDocs) {
-    const dim = await getImageDimensions(doc.dataUrl);
+    const fullUrl = getDocFullDataUrl(doc.id, false);
+    if (!fullUrl) continue;
+    const dim = await getImageDimensions(fullUrl);
     pages.push({
-      bytes: base64ToUint8(doc.dataUrl.split(",")[1]),
+      bytes: base64ToUint8(fullUrl.split(",")[1]),
       w: dim.w,
       h: dim.h
     });
   }
+
+  if (pages.length === 0) return notify("PDF ke liye koi valid image nahi mili.");
 
   const pdfBytes = buildMultiPagePdf(pages, pageW, pageH);
   const pdfBase64 = uint8ToBase64(pdfBytes);
@@ -1749,9 +1756,7 @@ function scanQrImage(event) {
   reader.onload = (e) => {
     const b64 = e.target.result.split(",")[1];
     document.getElementById("qrScanOutput").value = "Scanning...";
-    if (window.AndroidBridge) {
-      AndroidBridge.scanBarcodeFromBase64(b64);
-    }
+    if (window.AndroidBridge) AndroidBridge.scanBarcodeFromBase64(b64);
   };
   reader.readAsDataURL(file);
 }
@@ -1795,4 +1800,4 @@ function exportGeneratedQr(action) {
   }
 }
 
-initDB();
+loadFolderContents();
