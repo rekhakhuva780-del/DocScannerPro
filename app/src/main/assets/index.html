@@ -24,16 +24,19 @@
         <button class="small-btn primary" onclick="createFolderPrompt()">+ Folder</button>
       </div>
 
-      <div class="action-grid">
-        <label class="action-card">
-          <strong>Camera Scan</strong>
-          <span>Whiteboard / Paper</span>
-          <input type="file" accept="image/*" capture="environment" hidden onchange="handleImageInput(event)" />
-        </label>
-        <label class="action-card">
-          <strong>Gallery to PDF</strong>
-          <span>Single / Multiple Edit</span>
-          <input type="file" accept="image/*" multiple hidden onchange="handleImageInput(event)" />
+      <div class="action-grid three-col">
+        <button class="action-card" type="button" onclick="startSingleCamera()">
+          <strong>Camera 1</strong>
+          <span>Single Scan</span>
+        </button>
+        <button class="action-card multi-card" type="button" onclick="startMultiCamera()">
+          <strong>Camera Multi</strong>
+          <span>Batch Pages</span>
+        </button>
+        <label class="action-card gallery-card">
+          <strong>Gallery</strong>
+          <span>1 / Multiple</span>
+          <input type="file" accept="image/*" multiple hidden onchange="handleGalleryInput(event)" />
         </label>
       </div>
 
@@ -60,9 +63,9 @@
 
     <!-- TAB 2: 4-CORNER + 4-SLIDER CROP, ZOOM & FILTERS -->
     <section id="tab-editor" class="tab-panel">
-      <!-- Batch Gallery Edit Indicator -->
+      <!-- Batch Edit Indicator -->
       <div id="batchBar" class="batch-bar hidden">
-        <span id="batchLabel">Gallery Edit: 1 / 1</span>
+        <span id="batchLabel">Batch Edit: 1 / 1</span>
         <div class="batch-btns">
           <button class="small-btn" onclick="skipBatchItem()">Skip</button>
           <button class="small-btn" onclick="exitBatchEdit()">Done</button>
@@ -108,7 +111,7 @@
         4 gol dots se kone set karein, 4 side sliders se border khiskayein, fir <strong>Straighten</strong> dabayein.
       </div>
 
-      <!-- Bottom Filter Strip for Step 2 (Lighten & Sky Blue hata diye gaye hain) -->
+      <!-- Bottom Filter Strip for Step 2 -->
       <div id="filterStrip" class="filter-strip hidden">
         <button class="filter-chip active" data-filter="color" onclick="setFilter('color', this)">Color</button>
         <button class="filter-chip" data-filter="original" onclick="setFilter('original', this)">Original</button>
@@ -186,6 +189,22 @@
       </div>
     </section>
   </main>
+
+  <!-- MULTI-CAMERA SESSION POPUP -->
+  <div id="multiCamModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3 id="multiCamTitle">Multi Camera: 1 Photo Saved</h3>
+      <p class="muted">Agli photo khinchne ke liye <strong>+ Next Photo</strong> dabayein, ya sabko crop/enhance karne ke liye <strong>Edit All</strong> chunein.</p>
+      <div id="multiCamStrip" class="multi-strip"></div>
+      <div class="modal-actions">
+        <button class="small-btn primary big-btn" onclick="captureNextMultiPhoto()">+ Next Photo (Camera)</button>
+        <div class="row-btns" style="margin-bottom:0;">
+          <button class="small-btn" style="flex:1;" onclick="editAllMultiPhotos()">Edit All</button>
+          <button class="small-btn" style="flex:1;" onclick="finishMultiCamera()">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <nav class="bottom-nav">
     <button class="nav-btn active" onclick="switchTab('docs')">Documents</button>
