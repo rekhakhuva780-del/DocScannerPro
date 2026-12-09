@@ -22,9 +22,9 @@ android {
         if (releaseKeystoreFile.exists()) {
             create("release") {
                 storeFile = releaseKeystoreFile
-                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "DocScanner123"
-                keyAlias = System.getenv("KEY_ALIAS") ?: "docscanner"
-                keyPassword = System.getenv("KEY_PASSWORD") ?: "DocScanner123"
+                storePassword = System.getenv("KEYSTORE_PASSWORD")?.ifBlank { null } ?: "DocScanner123"
+                keyAlias = System.getenv("KEY_ALIAS")?.ifBlank { null } ?: "docscanner"
+                keyPassword = System.getenv("KEY_PASSWORD")?.ifBlank { null } ?: "DocScanner123"
             }
         }
     }
