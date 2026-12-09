@@ -4,6 +4,17 @@ on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      build_option:
+        description: "Kaunsa APK build karna hai?"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - 64bit
+          - 32bit
+          - debug
 
 jobs:
   build:
@@ -43,7 +54,6 @@ jobs:
                   with urllib.request.urlopen(req, timeout=60) as r:
                       data = r.read()
                   if len(data) < 100000:
-                      print("File too small:", len(data))
                       return False
                   with open(OUT, "wb") as f:
                       f.write(data)
@@ -57,7 +67,6 @@ jobs:
 
           downloaded = False
 
-          # 1. Search Maven Central for tesseract4android AAR
           try:
               res = fetch_json("https://search.maven.org/solrsearch/select?q=tesseract4android&rows=25&wt=json")
               docs = res.get("response", {}).get("docs", [])
@@ -85,7 +94,6 @@ jobs:
           except Exception as e:
               print("Maven search error:", e)
 
-          # 2. Fallback: Check GitHub Releases of adaptech-cz/Tesseract4Android
           if not downloaded:
               try:
                   rels = fetch_json("https://api.github.com/repos/adaptech-cz/Tesseract4Android/releases?per_page=5")
@@ -102,7 +110,6 @@ jobs:
               except Exception as e:
                   print("GitHub releases error:", e)
 
-          # 3. Fallback: Try JitPack for latest tag
           if not downloaded:
               try:
                   rels = fetch_json("https://api.github.com/repos/adaptech-cz/Tesseract4Android/releases?per_page=3")
@@ -126,16 +133,81 @@ jobs:
               raise SystemExit("ERROR: tesseract4android.aar download nahi ho paya.")
           EOF
 
+      - name: Prepare Release Keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > app/release.keystore
+            echo "Using custom GitHub Secrets keystore."
+          else
+            keytool -genkeypair -v \
+              -keystore app/release.keystore \
+              -storepass "${KEYSTORE_PASSWORD:-DocScanner123}" \
+              -keypass "${KEY_PASSWORD:-DocScanner123}" \
+              -alias "${KEY_ALIAS:-docscanner}" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=DocScannerPro, OU=Mobile, O=DocScanner, L=Rajkot, S=Gujarat, C=IN"
+            echo "Generated installable release signing keystore."
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug
+      - name: Build Selected APK(s)
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          BUILD_OPT: ${{ github.event.inputs.build_option || 'all' }}
+        run: |
+          mkdir -p release_apks
+          if [ "$BUILD_OPT" = "debug" ]; then
+            gradle assembleDebug -PabiTarget=all
+            cp app/build/outputs/apk/debug/*.apk release_apks/
+          else
+            gradle assembleRelease -PabiTarget="$BUILD_OPT"
+            for f in app/build/outputs/apk/release/*.apk; do
+              base=$(basename "$f")
+              case "$base" in
+                *armeabi-v7a*) cp "$f" "release_apks/DocScannerPro-32bit-armeabi-v7a-release.apk" ;;
+                *arm64-v8a*)   cp "$f" "release_apks/DocScannerPro-64bit-arm64-v8a-release.apk" ;;
+                *universal*)   cp "$f" "release_apks/DocScannerPro-Universal-release.apk" ;;
+                *)             cp "$f" "release_apks/$base" ;;
+              esac
+            done
+          fi
+          ls -lh release_apks/
 
-      - name: Upload APK Artifact
+      - name: Upload 64-bit Release APK
+        if: (github.event.inputs.build_option || 'all') == 'all' || github.event.inputs.build_option == '64bit'
         uses: actions/upload-artifact@v4
         with:
-          name: DocScannerPro-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: DocScannerPro-64bit-Release-APK
+          path: release_apks/DocScannerPro-64bit-arm64-v8a-release.apk
+
+      - name: Upload 32-bit Release APK
+        if: (github.event.inputs.build_option || 'all') == 'all' || github.event.inputs.build_option == '32bit'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DocScannerPro-32bit-Release-APK
+          path: release_apks/DocScannerPro-32bit-armeabi-v7a-release.apk
+
+      - name: Upload Universal Release APK
+        if: (github.event.inputs.build_option || 'all') == 'all'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DocScannerPro-Universal-Release-APK
+          path: release_apks/DocScannerPro-Universal-release.apk
+
+      - name: Upload Debug APKs
+        if: github.event.inputs.build_option == 'debug'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DocScannerPro-Debug-APKs
+          path: release_apks/*.apk
