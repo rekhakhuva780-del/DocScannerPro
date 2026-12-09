@@ -1266,10 +1266,44 @@ function applyCurrentFilterToWarped() {
   }
 }
 
-function buildLocalBackgroundMap(canvas, w, h) {
-  const div = Math.max(16, Math.round(Math.max(w, h) / 26));
-  const bw = Math.max(8, Math.round(w / div));
-  const bh = Math.max(8, Math.round(h / div));
+// ===== 10. SHADOW-FREE MORPHOLOGICAL CLOSING & ADAPTIVE B/W ENGINE =====
+function morph1D(src, dst, w, h, radius, isHorizontal, isDilate) {
+  if (isHorizontal) {
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        let best = isDilate ? 0 : 255;
+        const x0 = Math.max(0, x - radius);
+        const x1 = Math.min(w - 1, x + radius);
+        for (let k = x0; k <= x1; k++) {
+          const v = src[row + k];
+          if (isDilate ? v > best : v < best) best = v;
+        }
+        dst[row + x] = best;
+      }
+    }
+  } else {
+    for (let y = 0; y < h; y++) {
+      const y0 = Math.max(0, y - radius);
+      const y1 = Math.min(h - 1, y + radius);
+      for (let x = 0; x < w; x++) {
+        let best = isDilate ? 0 : 255;
+        for (let k = y0; k <= y1; k++) {
+          const v = src[k * w + x];
+          if (isDilate ? v > best : v < best) best = v;
+        }
+        dst[y * w + x] = best;
+      }
+    }
+  }
+}
+
+// Tracks sharp & soft shadow boundaries tightly without creating edge halos
+function buildShadowFreeIlluminationMap(canvas, w, h) {
+  const maxSide = 320;
+  const scale = Math.min(1, maxSide / Math.max(w, h));
+  const bw = Math.max(24, Math.round(w * scale));
+  const bh = Math.max(24, Math.round(h * scale));
 
   const smallC = document.createElement("canvas");
   smallC.width = bw;
@@ -1279,55 +1313,68 @@ function buildLocalBackgroundMap(canvas, w, h) {
 
   const sImg = sctx.getImageData(0, 0, bw, bh);
   const sd = sImg.data;
-  const copy = new Uint8ClampedArray(sd);
+  const count = bw * bh;
+  const valMap = new Uint8Array(count);
 
-  const neutralCandidates = [];
-  for (let i = 0; i < copy.length; i += 4) {
-    const r = copy[i], g = copy[i + 1], b = copy[i + 2];
-    const sat = Math.max(r, g, b) - Math.min(r, g, b);
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if (sat < 38 && lum > 105) neutralCandidates.push({ r, g, b, lum });
-  }
-  let gPaperR = 235, gPaperG = 235, gPaperB = 235;
-  if (neutralCandidates.length >= 6) {
-    neutralCandidates.sort((a, b) => a.lum - b.lum);
-    const pIdx = Math.min(neutralCandidates.length - 1, Math.floor(neutralCandidates.length * 0.85));
-    gPaperR = Math.max(155, neutralCandidates[pIdx].r);
-    gPaperG = Math.max(155, neutralCandidates[pIdx].g);
-    gPaperB = Math.max(155, neutralCandidates[pIdx].b);
+  // Neutral paper white-balance estimate (removes warm/cool light tint)
+  let sumR = 0, sumG = 0, sumB = 0, wbCount = 0;
+  for (let i = 0, p = 0; i < sd.length; i += 4, p++) {
+    const r = sd[i], g = sd[i + 1], b = sd[i + 2];
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    valMap[p] = maxC;
+
+    if (maxC - minC < 30 && maxC > 85) {
+      sumR += r;
+      sumG += g;
+      sumB += b;
+      wbCount++;
+    }
   }
 
+  let wbR = 1, wbG = 1, wbB = 1;
+  if (wbCount > 25) {
+    const avgR = sumR / wbCount;
+    const avgG = sumG / wbCount;
+    const avgB = sumB / wbCount;
+    const avgMax = Math.max(avgR, avgG, avgB);
+    wbR = Math.max(0.88, Math.min(1.14, avgMax / Math.max(1, avgR)));
+    wbG = Math.max(0.88, Math.min(1.14, avgMax / Math.max(1, avgG)));
+    wbB = Math.max(0.88, Math.min(1.14, avgMax / Math.max(1, avgB)));
+  }
+
+  // Morphological Closing = Dilate (erases dark text) -> Erode (snaps shadow edge back)
+  const radius = Math.max(4, Math.min(7, Math.round(Math.max(bw, bh) / 52)));
+  const tmp1 = new Uint8Array(count);
+  const dilated = new Uint8Array(count);
+  const tmp2 = new Uint8Array(count);
+  const closed = new Uint8Array(count);
+
+  morph1D(valMap, tmp1, bw, bh, radius, true, true);
+  morph1D(tmp1, dilated, bw, bh, radius, false, true);
+  morph1D(dilated, tmp2, bw, bh, radius, true, false);
+  morph1D(tmp2, closed, bw, bh, radius, false, false);
+
+  // Light 3x3 smoothing removes tiny step seams
   for (let y = 0; y < bh; y++) {
     for (let x = 0; x < bw; x++) {
-      let bestLum = -1;
-      let br = gPaperR, bg = gPaperG, bb = gPaperB;
-
-      for (let dy = -2; dy <= 2; dy++) {
-        const yy = Math.max(0, Math.min(bh - 1, y + dy));
-        for (let dx = -2; dx <= 2; dx++) {
-          const xx = Math.max(0, Math.min(bw - 1, x + dx));
-          const ii = (yy * bw + xx) * 4;
-          const r = copy[ii], g = copy[ii + 1], b = copy[ii + 2];
-          const sat = Math.max(r, g, b) - Math.min(r, g, b);
-          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-          const score = lum - sat * 1.1;
-          if (score > bestLum) {
-            bestLum = score;
-            br = r; bg = g; bb = b;
-          }
+      let sum = 0, n = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= bh) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= bw) continue;
+          sum += closed[yy * bw + xx];
+          n++;
         }
       }
-
-      const localSat = Math.max(br, bg, bb) - Math.min(br, bg, bb);
-      const pull = Math.min(1, Math.max(0, (localSat - 24) / 36));
-      br = br * (1 - pull) + gPaperR * pull;
-      bg = bg * (1 - pull) + gPaperG * pull;
-      bb = bb * (1 - pull) + gPaperB * pull;
-
+      const v = Math.max(36, Math.min(255, Math.round(sum / n)));
       const oi = (y * bw + x) * 4;
-      sd[oi] = Math.max(105, Math.min(255, br));
-      sd[oi + 1] = Math.max(105, Math.min(255, bg));
-      sd[oi + 2] = Math.max(105, Math.min(255, bb));
+      sd[oi] = v;
+      sd[oi + 1] = v;
+      sd[oi + 2] = v;
+      sd[oi + 3] = 255;
     }
   }
   sctx.putImageData(sImg, 0, 0);
@@ -1338,7 +1385,13 @@ function buildLocalBackgroundMap(canvas, w, h) {
   const bgCtx = bgC.getContext("2d");
   bgCtx.imageSmoothingEnabled = true;
   bgCtx.drawImage(smallC, 0, 0, w, h);
-  return bgCtx.getImageData(0, 0, w, h).data;
+
+  return {
+    illumData: bgCtx.getImageData(0, 0, w, h).data,
+    wbR,
+    wbG,
+    wbB
+  };
 }
 
 function applyUnsharpLuminance(d, w, h, amount) {
@@ -1359,34 +1412,97 @@ function applyUnsharpLuminance(d, w, h, amount) {
   }
 }
 
+function applyAdaptiveBW(normLum, d, w, h) {
+  const stride = w + 1;
+  const integ = new Float64Array(stride * (h + 1));
+
+  // Build 2D Integral Image for fast local adaptive thresholding
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    const rowOff = y * w;
+    const iRow = (y + 1) * stride;
+    const prevRow = y * stride;
+    for (let x = 0; x < w; x++) {
+      rowSum += normLum[rowOff + x];
+      integ[iRow + x + 1] = integ[prevRow + x + 1] + rowSum;
+    }
+  }
+
+  const winR = Math.max(12, Math.min(24, Math.round(Math.max(w, h) / 60)));
+
+  for (let y = 0; y < h; y++) {
+    const y1 = Math.max(0, y - winR);
+    const y2 = Math.min(h - 1, y + winR);
+    const rTop = y1 * stride;
+    const rBot = (y2 + 1) * stride;
+
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x;
+      const val = normLum[p];
+      let out = 255;
+
+      if (val < 110) {
+        out = 0; // Solid dark ink / lines
+      } else if (val <= 232) {
+        const x1 = Math.max(0, x - winR);
+        const x2 = Math.min(w - 1, x + winR);
+        const area = (x2 - x1 + 1) * (y2 - y1 + 1);
+        const sum = integ[rBot + x2 + 1] - integ[rTop + x2 + 1] - integ[rBot + x1] + integ[rTop + x1];
+        const localMean = sum / area;
+        if (val < localMean - 14) out = 0;
+      }
+
+      const idx = p * 4;
+      d[idx] = out;
+      d[idx + 1] = out;
+      d[idx + 2] = out;
+    }
+  }
+}
+
 function applyPixelFilter(ctx, w, h, mode) {
   const imgData = ctx.getImageData(0, 0, w, h);
   const d = imgData.data;
 
   if (mode === "color" || mode === "magic" || mode === "bw" || mode === "grey") {
-    const bgD = buildLocalBackgroundMap(ctx.canvas, w, h);
+    const { illumData, wbR, wbG, wbB } = buildShadowFreeIlluminationMap(ctx.canvas, w, h);
+
+    if (mode === "bw") {
+      const normLum = new Uint8Array(w * h);
+      for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+        const illum = Math.max(36, illumData[i]);
+        const s = 255 / illum;
+        const r = Math.min(255, d[i] * s);
+        const g = Math.min(255, d[i + 1] * s);
+        const b = Math.min(255, d[i + 2] * s);
+        normLum[p] = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+      }
+      applyAdaptiveBW(normLum, d, w, h);
+      ctx.putImageData(imgData, 0, 0);
+      return;
+    }
 
     for (let i = 0; i < d.length; i += 4) {
-      const br = bgD[i];
-      const bg = bgD[i + 1];
-      const bb = bgD[i + 2];
+      const illum = Math.max(36, illumData[i]);
+      const s = 255 / illum;
 
-      let r = Math.min(255, (d[i] / br) * 255);
-      let g = Math.min(255, (d[i + 1] / bg) * 255);
-      let b = Math.min(255, (d[i + 2] / bb) * 255);
+      let r = Math.min(255, d[i] * s * wbR);
+      let g = Math.min(255, d[i + 1] * s * wbG);
+      let b = Math.min(255, d[i + 2] * s * wbB);
 
       if (mode === "color" || mode === "magic") {
         const sat = Math.max(r, g, b) - Math.min(r, g, b);
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
 
-        const whiteStart = mode === "color" ? 218 : 224;
-        const whiteFull = mode === "color" ? 242 : 246;
+        // Neutral bright paper fades to clean white; colored boxes, stamps & pen stay vivid
+        const whiteStart = mode === "color" ? 210 : 216;
+        const whiteFull = mode === "color" ? 236 : 240;
         const lumF = Math.max(0, Math.min(1, (lum - whiteStart) / (whiteFull - whiteStart)));
-        const neuF = Math.max(0, Math.min(1, (26 - sat) / 16));
+        const neuF = Math.max(0, Math.min(1, (32 - sat) / 18));
         const rawBlend = lumF * neuF;
         const paperBlend = rawBlend * rawBlend * (3 - 2 * rawBlend);
 
-        const gamma = mode === "color" ? 1.22 : 1.28;
+        const gamma = mode === "color" ? 1.24 : 1.30;
         const targetLum = Math.pow(lum / 255, gamma) * 255;
         const lumScale = lum > 1 ? targetLum / lum : 1;
 
@@ -1395,7 +1511,7 @@ function applyPixelFilter(ctx, w, h, mode) {
         let cb = b * lumScale;
 
         const newLum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
-        const satBoost = mode === "color" ? 1.32 : 1.2;
+        const satBoost = mode === "color" ? 1.30 : 1.18;
         cr = newLum + (cr - newLum) * satBoost;
         cg = newLum + (cg - newLum) * satBoost;
         cb = newLum + (cb - newLum) * satBoost;
@@ -1403,14 +1519,10 @@ function applyPixelFilter(ctx, w, h, mode) {
         r = cr + (255 - cr) * paperBlend;
         g = cg + (255 - cg) * paperBlend;
         b = cb + (255 - cb) * paperBlend;
-      } else if (mode === "bw") {
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        const v = lum > 195 ? 255 : 0;
-        r = g = b = v;
       } else if (mode === "grey") {
-        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        const lumF = Math.max(0, Math.min(1, (lum - 216) / 26));
-        const ink = Math.pow(lum / 255, 1.25) * 255;
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const lumF = Math.max(0, Math.min(1, (lum - 210) / 26));
+        const ink = Math.pow(lum / 255, 1.26) * 255;
         r = g = b = ink + (255 - ink) * lumF;
       }
 
@@ -1419,7 +1531,7 @@ function applyPixelFilter(ctx, w, h, mode) {
       d[i + 2] = Math.max(0, Math.min(255, b));
     }
 
-    if (mode === "magic") applyUnsharpLuminance(d, w, h, 0.55);
+    if (mode === "magic") applyUnsharpLuminance(d, w, h, 0.50);
     else if (mode === "color") applyUnsharpLuminance(d, w, h, 0.28);
 
     ctx.putImageData(imgData, 0, 0);
