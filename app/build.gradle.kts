@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val abiTarget = (project.findProperty("abiTarget") as String?) ?: "all"
+val releaseKeystoreFile = file("release.keystore")
+
 android {
     namespace = "com.docscanner.pro"
     compileSdk = 34
@@ -11,13 +14,42 @@ android {
         applicationId = "com.docscanner.pro"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "2.2"
+        versionCode = 4
+        versionName = "2.4"
+    }
+
+    signingConfigs {
+        if (releaseKeystoreFile.exists()) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "DocScanner123"
+                keyAlias = System.getenv("KEY_ALIAS") ?: "docscanner"
+                keyPassword = System.getenv("KEY_PASSWORD") ?: "DocScanner123"
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (releaseKeystoreFile.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            when (abiTarget) {
+                "32bit" -> include("armeabi-v7a")
+                "64bit" -> include("arm64-v8a")
+                else -> include("armeabi-v7a", "arm64-v8a")
+            }
+            isUniversalApk = (abiTarget == "all")
         }
     }
 
